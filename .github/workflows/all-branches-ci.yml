@@ -1,0 +1,463 @@
+# All-branches CI & artifact build workflow.
+#
+# - Triggers on every push to every branch, pull requests, and manual dispatch.
+# - Cancels superseded in-progress runs on the same ref when new commits arrive, while still
+#   verifying every commit in the push/PR range.
+# - Produces full unsigned Tauri installer artifacts for Linux and Windows (x64 & ARM64).
+# - Runs macOS Rust tests only (no macOS build/artifacts) with `continue-on-error: true`
+#   so macOS runner or Apple-environment failures do not fail the workflow.
+name: All Branches CI & Builds
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: all-branches-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-commits:
+    name: Verify Commits & Frontend (Ubuntu)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Verify every commit in range
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          head_ref="$HEAD_SHA"
+          base_ref=""
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base_ref="$PR_BASE"
+            head_ref="$PR_HEAD"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              base_ref="$PUSH_BEFORE"
+            elif [ -n "$DEFAULT_BRANCH" ]; then
+              git fetch --no-tags origin "$DEFAULT_BRANCH" >/dev/null 2>&1 || true
+              if git rev-parse --verify "FETCH_HEAD" >/dev/null 2>&1; then
+                base_ref="$(git merge-base FETCH_HEAD "$head_ref" || true)"
+              fi
+            fi
+          fi
+
+          commits=()
+          if [ -n "$base_ref" ] && git cat-file -e "${base_ref}^{commit}" 2>/dev/null; then
+            mapfile -t commits < <(git rev-list --reverse "${base_ref}..${head_ref}")
+          fi
+          if [ "${#commits[@]}" -eq 0 ]; then
+            commits=("$(git rev-parse "$head_ref")")
+          fi
+          if [ "${#commits[@]}" -gt 25 ]; then
+            echo "::notice::Testing the latest 25 of ${#commits[@]} commits in range."
+            commits=("${commits[@]: -25}")
+          fi
+
+          restore_head() {
+            git checkout --force "$head_ref" >/dev/null 2>&1 || true
+          }
+          trap restore_head EXIT
+
+          last_lock_hash="$(sha256sum package-lock.json | awk '{print $1}')"
+          for sha in "${commits[@]}"; do
+            subject="$(git log -1 --format=%s "$sha")"
+            echo "::group::Frontend verify $sha ($subject)"
+            git checkout --force "$sha"
+
+            current_lock_hash="$(sha256sum package-lock.json | awk '{print $1}')"
+            if [ "$current_lock_hash" != "$last_lock_hash" ]; then
+              npm ci
+              last_lock_hash="$current_lock_hash"
+            fi
+
+            npm run verify
+            echo "::endgroup::"
+          done
+
+          restore_head
+          if [ "$(sha256sum package-lock.json | awk '{print $1}')" != "$last_lock_hash" ]; then
+            npm ci
+          fi
+
+      - name: Production Frontend Build
+        run: npm run build
+
+  rust-test:
+    name: Rust Tests (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+            strict_clippy: false
+          - name: Windows
+            os: windows-latest
+            strict_clippy: true
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install Linux system dependencies
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            libjavascriptcoregtk-4.1-dev \
+            libsoup-3.0-dev \
+            librsvg2-dev \
+            libssl-dev \
+            build-essential \
+            libasound2-dev \
+            libdbus-1-dev \
+            cmake
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: all-branches-test-${{ matrix.os }}
+
+      - name: Check Rust commits in range
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          head_ref="$HEAD_SHA"
+          base_ref=""
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base_ref="$PR_BASE"
+            head_ref="$PR_HEAD"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              base_ref="$PUSH_BEFORE"
+            elif [ -n "$DEFAULT_BRANCH" ]; then
+              git fetch --no-tags origin "$DEFAULT_BRANCH" >/dev/null 2>&1 || true
+              if git rev-parse --verify "FETCH_HEAD" >/dev/null 2>&1; then
+                base_ref="$(git merge-base FETCH_HEAD "$head_ref" || true)"
+              fi
+            fi
+          fi
+
+          commits=()
+          if [ -n "$base_ref" ] && git cat-file -e "${base_ref}^{commit}" 2>/dev/null; then
+            mapfile -t commits < <(git rev-list --reverse "${base_ref}..${head_ref}")
+          fi
+          if [ "${#commits[@]}" -gt 25 ]; then
+            commits=("${commits[@]: -25}")
+          fi
+
+          restore_head() {
+            git checkout --force "$head_ref" >/dev/null 2>&1 || true
+          }
+          trap restore_head EXIT
+
+          # Skip checking intermediate commits that did not touch src-tauri/.
+          for sha in "${commits[@]}"; do
+            if [ "$sha" = "$(git rev-parse "$head_ref")" ]; then
+              continue
+            fi
+            if git diff-tree --no-commit-id --name-only -r "$sha" -- src-tauri/ | grep -q .; then
+              subject="$(git log -1 --format=%s "$sha")"
+              echo "::group::Rust check $sha ($subject)"
+              git checkout --force "$sha"
+              (cd src-tauri && cargo check --locked)
+              echo "::endgroup::"
+            fi
+          done
+
+      - name: Run All Rust Unit Tests
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: Clippy (strict)
+        if: matrix.strict_clippy
+        working-directory: src-tauri
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Clippy
+        if: ${{ !matrix.strict_clippy }}
+        working-directory: src-tauri
+        run: cargo clippy --all-targets --locked
+
+  rust-test-macos:
+    name: Rust Tests (macOS — non-blocking)
+    runs-on: macos-latest
+    # Tests only (no macOS build/artifacts). macOS-specific runner/SDK/signing gaps must not
+    # fail the whole workflow or block Linux/Windows artifacts.
+    continue-on-error: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: all-branches-test-macos
+
+      - name: Run macOS Rust Unit Tests
+        id: macos_tests
+        continue-on-error: true
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: macOS Clippy
+        id: macos_clippy
+        continue-on-error: true
+        working-directory: src-tauri
+        run: cargo clippy --all-targets --locked
+
+      - name: Report macOS test status
+        if: steps.macos_tests.outcome != 'success' || steps.macos_clippy.outcome != 'success'
+        shell: bash
+        run: |
+          echo "::warning::macOS tests or clippy did not pass cleanly (non-blocking; no macOS artifacts requested)."
+
+  build-linux:
+    name: Full Build (Linux)
+    needs: [verify-commits, rust-test]
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux system dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libgtk-3-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev \
+            libasound2-dev \
+            libdbus-1-dev \
+            cmake \
+            patchelf
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          key: all-branches-build-linux-x64
+
+      - run: npm ci
+
+      - name: Write unsigned Tauri build override
+        shell: bash
+        run: |
+          cat <<'EOF' > "$RUNNER_TEMP/tauri-branch-override.json"
+          {
+            "bundle": {
+              "createUpdaterArtifacts": false
+            }
+          }
+          EOF
+
+      - name: Build Linux bundles
+        shell: bash
+        run: |
+          npx tauri build --ci --config "$RUNNER_TEMP/tauri-branch-override.json" --bundles deb,rpm,appimage
+
+      - name: Collect Linux build artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/build-artifacts"
+          mkdir -p "$out_dir/deb" "$out_dir/rpm" "$out_dir/appimage"
+          find src-tauri/target/release/bundle -maxdepth 2 -type f -name '*.deb' -exec cp -v {} "$out_dir/deb/" \;
+          find src-tauri/target/release/bundle -maxdepth 2 -type f -name '*.rpm' -exec cp -v {} "$out_dir/rpm/" \;
+          find src-tauri/target/release/bundle -maxdepth 2 -type f -name '*.AppImage' -exec cp -v {} "$out_dir/appimage/" \;
+          ls -lh "$out_dir"/*
+
+      - name: Upload Linux .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zuno-linux-x64-deb
+          path: ${{ runner.temp }}/build-artifacts/deb/*.deb
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload Linux .rpm artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zuno-linux-x64-rpm
+          path: ${{ runner.temp }}/build-artifacts/rpm/*.rpm
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zuno-linux-x64-appimage
+          path: ${{ runner.temp }}/build-artifacts/appimage/*.AppImage
+          retention-days: 7
+          if-no-files-found: error
+
+  build-windows:
+    name: Full Build (${{ matrix.platform.name }})
+    needs: [verify-commits, rust-test]
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: Windows
+            artifact_name: windows-x64
+            os: windows-latest
+            rust_target: ""
+            build_args: --bundles msi,nsis
+          - name: Windows ARM64
+            artifact_name: windows-arm64
+            os: windows-11-arm
+            rust_target: aarch64-pc-windows-msvc
+            build_args: --target aarch64-pc-windows-msvc --bundles msi,nsis
+    runs-on: ${{ matrix.platform.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Select Clang for Windows ARM64 native dependencies
+        if: matrix.platform.name == 'Windows ARM64'
+        shell: pwsh
+        run: |
+          "CC_aarch64_pc_windows_msvc=clang" >> $env:GITHUB_ENV
+
+      - name: Add Rust target
+        if: matrix.platform.rust_target != ''
+        run: rustup target add ${{ matrix.platform.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          key: all-branches-build-${{ matrix.platform.artifact_name }}
+
+      - run: npm ci
+
+      - name: Write unsigned Tauri build override
+        shell: bash
+        run: |
+          cat <<'EOF' > "$RUNNER_TEMP/tauri-branch-override.json"
+          {
+            "bundle": {
+              "createUpdaterArtifacts": false
+            }
+          }
+          EOF
+
+      - name: Build Windows bundles
+        shell: bash
+        run: |
+          override_path="${RUNNER_TEMP//\\//}/tauri-branch-override.json"
+          npx tauri build --ci --config "$override_path" ${{ matrix.platform.build_args }}
+
+      - name: Collect Windows build artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/build-artifacts"
+          mkdir -p "$out_dir/msi" "$out_dir/nsis" "$out_dir/portable"
+          if [ -n "${{ matrix.platform.rust_target }}" ]; then
+            release_dir="src-tauri/target/${{ matrix.platform.rust_target }}/release"
+          else
+            release_dir="src-tauri/target/release"
+          fi
+          find "$release_dir/bundle" -maxdepth 2 -type f -name '*.msi' -exec cp -v {} "$out_dir/msi/" \;
+          find "$release_dir/bundle" -maxdepth 2 -type f -name '*.exe' -exec cp -v {} "$out_dir/nsis/" \;
+          portable_exe="$(find "$release_dir" -maxdepth 1 -type f -name '*.exe' | head -n 1 || true)"
+          if [ -n "$portable_exe" ]; then
+            cp -v "$portable_exe" "$out_dir/portable/Zuno-${{ matrix.platform.artifact_name }}-portable.exe"
+          fi
+          ls -lh "$out_dir"/*
+
+      - name: Upload Windows MSI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zuno-${{ matrix.platform.artifact_name }}-msi
+          path: ${{ runner.temp }}/build-artifacts/msi/*.msi
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload Windows NSIS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zuno-${{ matrix.platform.artifact_name }}-nsis
+          path: ${{ runner.temp }}/build-artifacts/nsis/*.exe
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload Windows portable exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zuno-${{ matrix.platform.artifact_name }}-portable
+          path: ${{ runner.temp }}/build-artifacts/portable/*.exe
+          retention-days: 7
+          if-no-files-found: error
